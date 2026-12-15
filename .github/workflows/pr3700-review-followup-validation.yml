@@ -1,79 +1,88 @@
-name: PR3700 Review Follow-up Validation
-
+name: PR3700 Final QC (official suites and standard benchmark)
 on:
-  push:
-    branches:
-      - staging/pr-3700-review-20261216
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  linux:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
+  tests:
+    name: ${{ matrix.variant }} / ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
+        variant: [A, B]
+        mode: [official, tsan]
         include:
-          - name: Linux x86-64 C11 atomics
-            runner: ubuntu-24.04
-            disable_c11_atomics: false
-            valgrind: true
-          - name: Linux x86-64 fallback
-            runner: ubuntu-24.04
-            disable_c11_atomics: true
-            valgrind: false
-          - name: Linux ARM64 C11 atomics
-            runner: ubuntu-24.04-arm
-            disable_c11_atomics: false
-            valgrind: false
+          - variant: A
+            sha: 29a8d35d1c54a197e86100eeee73d495ecd788cc
+          - variant: B
+            sha: 34c07109c266c74923cf9712f41ada0437bf108b
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          submodules: recursive
+      - name: Verify exact commit
+        run: test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang valgrind
-      - name: Configure
-        env:
-          DISABLE_C11_ATOMICS: ${{ matrix.disable_c11_atomics }}
+          sudo apt-get install -y cmake ninja-build clang golang-go perl
+      - name: Official regression suite
+        if: matrix.mode == 'official'
         run: |
-          if [ "$DISABLE_C11_ATOMICS" = "true" ]; then
-            cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DCMAKE_C_FLAGS=-D__STDC_NO_ATOMICS__
-          else
-            cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
-          fi
-      - name: Build crypto_test
-        run: cmake --build build --target crypto_test -j 4
-      - name: Fork-generation regression
-        run: build/crypto/crypto_test --gtest_filter='ForkDetect.*'
-      - name: Valgrind regression
-        if: ${{ matrix.valgrind }}
-        run: valgrind --tool=memcheck --error-exitcode=99 build/crypto/crypto_test --gtest_filter='ForkDetect.SimultaneousFirstReadAfterFork'
-
-  freebsd:
-    name: FreeBSD 14.2 fallback build and tests
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: cpa.sh {0}
+          cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DDISABLE_GO=ON
+          cmake --build build --target run_minimal_tests --parallel 4
+          cmake -S . -B build -DDISABLE_GO=OFF
+          cmake --build build --target run_tests --parallel 4
+      - name: Official tests with ThreadSanitizer
+        if: matrix.mode == 'tsan'
+        env:
+          TSAN_OPTIONS: halt_on_error=1:exitcode=66
+        run: |
+          cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DDISABLE_GO=ON -DTSAN=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --target run_minimal_tests --parallel 4
+  benchmark:
+    name: Standard paired RNG benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Start FreeBSD VM
-        uses: cross-platform-actions/action@v1.6.0
         with:
-          operating_system: freebsd
-          architecture: x86-64
-          version: "14.2"
-          shell: bash
-          memory: 12G
-          cpu_count: 3
+          ref: 29a8d35d1c54a197e86100eeee73d495ecd788cc
+          path: A
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          ref: 34c07109c266c74923cf9712f41ada0437bf108b
+          path: B
+          submodules: recursive
       - name: Install dependencies
-        run: sudo pkg install -y cmake ninja go gmake perl5
-      - name: Configure and build crypto_test
         run: |
-          cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
-          cmake --build build --target crypto_test -j 3
-      - name: Run crypto_test
-        run: build/crypto/crypto_test
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang perl
+      - name: Build identical release configurations
+        run: |
+          test "$(git -C A rev-parse HEAD)" = 29a8d35d1c54a197e86100eeee73d495ecd788cc
+          test "$(git -C B rev-parse HEAD)" = 34c07109c266c74923cf9712f41ada0437bf108b
+          for v in A B; do
+            cmake -S "$v" -B "$v/build" -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DDISABLE_GO=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+            cmake --build "$v/build" --target bssl --parallel 4
+          done
+      - name: Alternate seven paired runs
+        run: |
+          mkdir -p results
+          for t in 1 4; do
+            for i in $(seq 1 7); do
+              if [ $((i % 2)) -eq 0 ]; then order="B A"; else order="A B"; fi
+              for v in $order; do
+                "$v/build/tool/bssl" speed -filter RNG -threads "$t" -timeout 1 -json | tee "results/${v}-${t}-${i}.json"
+              done
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: paired-standard-rng-benchmark
+          path: results/
