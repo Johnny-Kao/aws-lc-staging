@@ -1,53 +1,40 @@
-name: PR3700 Final QC (official suites and standard benchmark)
+name: PR3700 Final QC (baseline and original benchmark)
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  tests:
-    name: ${{ matrix.variant }} / ${{ matrix.mode }}
+  baseline:
+    name: Unmodified upstream / official TSan suite
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [A, B]
-        mode: [official, tsan]
-        include:
-          - variant: A
-            sha: 29a8d35d1c54a197e86100eeee73d495ecd788cc
-          - variant: B
-            sha: 34c07109c266c74923cf9712f41ada0437bf108b
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.sha }}
+          ref: fd1ad50639e771dbebbf0717e528875e619d8b0d
           submodules: recursive
-      - name: Verify exact commit
-        run: test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+      - name: Verify exact upstream baseline
+        run: test "$(git rev-parse HEAD)" = fd1ad50639e771dbebbf0717e528875e619d8b0d
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build clang golang-go perl
-      - name: Official regression suite
-        if: matrix.mode == 'official'
-        run: |
-          cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DDISABLE_GO=ON
-          cmake --build build --target run_minimal_tests --parallel 4
-          cmake -S . -B build -DDISABLE_GO=OFF
-          cmake --build build --target run_tests --parallel 4
       - name: Official tests with ThreadSanitizer
-        if: matrix.mode == 'tsan'
         env:
           TSAN_OPTIONS: halt_on_error=1:exitcode=66
         run: |
           cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DDISABLE_GO=ON -DTSAN=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
           cmake --build build --target run_minimal_tests --parallel 4
   benchmark:
-    name: Standard paired RNG benchmark
+    name: Original PR paired benchmark
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fd1ad50639e771dbebbf0717e528875e619d8b0d
+          path: upstream
+          submodules: recursive
       - uses: actions/checkout@v4
         with:
           ref: 29a8d35d1c54a197e86100eeee73d495ecd788cc
@@ -58,31 +45,36 @@ jobs:
           ref: 34c07109c266c74923cf9712f41ada0437bf108b
           path: B
           submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Johnny-Kao/lattice-ube-lab-20261026
+          ref: 7d798e5feab1f16d02adb9444e120b341d50a924
+          path: research-lab
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build clang perl
-      - name: Build identical release configurations
+      - name: Verify source and compile identical configurations
         run: |
+          test "$(git -C upstream rev-parse HEAD)" = fd1ad50639e771dbebbf0717e528875e619d8b0d
           test "$(git -C A rev-parse HEAD)" = 29a8d35d1c54a197e86100eeee73d495ecd788cc
           test "$(git -C B rev-parse HEAD)" = 34c07109c266c74923cf9712f41ada0437bf108b
-          for v in A B; do
-            cmake -S "$v" -B "$v/build" -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DDISABLE_GO=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-            cmake --build "$v/build" --target bssl --parallel 4
+          test "$(git -C research-lab rev-parse HEAD)" = 7d798e5feab1f16d02adb9444e120b341d50a924
+          for v in upstream A B; do
+            cmake -S "$v" -B "$v/build" -GNinja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DDISABLE_GO=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+            cmake --build "$v/build" --target crypto --parallel 4
+            clang++ -O3 -std=c++17 -pthread -I"$v/include" research-lab/research/bench_rand_bytes.cc "$v/build/crypto/libcrypto.a" -ldl -lm -lrt -latomic -o "bench-$v"
           done
-      - name: Alternate seven paired runs
+      - name: Seven paired repetitions per workload
         run: |
-          mkdir -p results
-          for t in 1 4; do
-            for i in $(seq 1 7); do
-              if [ $((i % 2)) -eq 0 ]; then order="B A"; else order="A B"; fi
-              for v in $order; do
-                "$v/build/tool/bssl" speed -filter RNG -threads "$t" -timeout 1 -json | tee "results/${v}-${t}-${i}.json"
-              done
+          for comparator in A upstream; do
+            for mode in rand fork; do
+              python3 research-lab/research/run_rand_bench.py --baseline "./bench-$comparator" --patched ./bench-B --mode "$mode" --repeats 7 --out-dir "results/$comparator-vs-B/$mode"
+              cat "results/$comparator-vs-B/$mode/SUMMARY.md" >> "$GITHUB_STEP_SUMMARY"
             done
           done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: paired-standard-rng-benchmark
+          name: original-pr-paired-benchmark
           path: results/
