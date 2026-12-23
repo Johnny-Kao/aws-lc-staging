@@ -32,7 +32,7 @@
 #include "fork_ube_detect.h"
 #include "../internal.h"
 
-#if defined(OPENSSL_LINUX) && defined(OPENSSL_C11_ATOMIC)
+#if defined(AWSLC_FORK_UBE_DETECTION_SUPPORTED) && defined(OPENSSL_C11_ATOMIC)
 #include <stdatomic.h>
 #define AWSLC_FORK_UBE_C11_ATOMIC
 #endif
@@ -244,7 +244,7 @@ static void init_fork_detect(void) {
 }
 
 #if defined(AWSLC_FORK_UBE_C11_ATOMIC)
-// get_fork_ube_generation_c11_atomic is the Linux implementation when C11
+// get_fork_ube_generation_c11_atomic is the implementation when C11
 // atomics are available. The uncontended path only performs an atomic load.
 static uint64_t get_fork_ube_generation_c11_atomic(void) {
   _Atomic uint32_t *const flag_ptr = fork_detect_addr;
